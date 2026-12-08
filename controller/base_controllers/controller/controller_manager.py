@@ -13,16 +13,17 @@ from rcl_interfaces.srv import GetParameters
 from ament_index_python import get_package_share_directory
 from ackermann_msgs.msg import AckermannDriveStamped
 from f110_msgs.msg import (CarStateStamped, GapData, ObstacleArray, PidData, Wpnt, WpntArray)
-from geometry_msgs.msg import Point, PointStamped, Pose, PoseStamped
+from geometry_msgs.msg import Point, PointStamped, Pose, PoseStamped, Vector3Stamped
 from nav_msgs.msg import Odometry, Path
 from sensor_msgs.msg import Imu, LaserScan
-from std_msgs.msg import Float32, Float32MultiArray, Float64, String
+from std_msgs.msg import Bool, Float32, Float32MultiArray, Float64, String
 from visualization_msgs.msg import Marker, MarkerArray
 from frenet_conversion.frenet_converter import FrenetConverter
 
 from controller.map import MAP_Controller
 from controller.pp import PP_Controller
 from controller.ftg import FTG_Controller
+from controller import pltn
 from rcl_interfaces.msg import ParameterValue, ParameterType, ParameterDescriptor, FloatingPointRange, IntegerRange, SetParametersResult
 from rclpy.parameter import Parameter
 from tf_transformations import quaternion_from_euler
@@ -98,6 +99,12 @@ class Controller(Node):
             self.get_logger().info("Initializing FTG controller")
             self.init_ftg_controller()
             self.prioritize_dyn = False
+        elif self.mode == "PLTN":
+            # platooning: PP steers, controller/pltn.py commands the speed
+            self.get_logger().info("Initializing PLTN controller")
+            self.init_pp_controller()
+            self.init_pltn_controller()
+            self.prioritize_dyn = self.l1_params["prioritize_dyn"]
         else:
             self.get_logger().error(f"Invalid mode: {self.mode}")
             return
@@ -186,6 +193,14 @@ class Controller(Node):
                         'default': self.l1_params["blind_trailing_speed"],
                         'descriptor': ParameterDescriptor(type=ParameterType.PARAMETER_DOUBLE, floating_point_range=[FloatingPointRange(from_value=0.0, to_value=3.0, step=0.01)])}]
         self.declare_dyn_parameters(param_dicts)
+
+        if self.mode == "PLTN":
+            # The longitudinal experiment must not leak into the steering: PP scales the steering angle with the
+            # measured acceleration (+-1 m/s^2 thresholds) and with the raceline speed, which PLTN does not follow.
+            self.set_parameters([Parameter('acc_scaler_for_steer', value=1.0),
+                                 Parameter('dec_scaler_for_steer', value=1.0),
+                                 Parameter('downscale_factor', value=0.0)])
+            self.get_logger().info("PLTN: acc_scaler_for_steer = dec_scaler_for_steer = 1.0, downscale_factor = 0.0")
 
         # main loop
         self.create_timer(1 / self.rate, self.control_loop)
@@ -352,6 +367,72 @@ class Controller(Node):
         psi_track = np.interp(self.position_in_map_frenet[0], self.waypoints_s, self.waypoints_psi_unwrapped)
         return (self.position_in_odom[0, 2] + self.map_to_odom_yaw - psi_track + np.pi) % (2 * np.pi) - np.pi
 
+    def load_pltn_controller(self):
+        """Builds the longitudinal platoon controller from config/<racecar_version>/pltn_params.yaml."""
+        config_path = os.path.join(get_package_share_directory('stack_master'), 'config', self.racecar_version,
+                                   'pltn_params.yaml')
+        with open(config_path, 'r') as f:
+            params = pltn.PlatoonParams.from_dict(yaml.safe_load(f))
+        ok, lines = pltn.design_report(params)
+        log = self.get_logger().info if ok else self.get_logger().warning
+        log(f"PLTN vehicle {params.vehicle_index}, {params.scheme}, m = {params.num_predecessors}, k = {params.k}, "
+            f"listens to vehicle(s) {pltn.predecessor_indices(params.vehicle_index, params.num_predecessors)}: "
+            + "; ".join(lines))
+        return pltn.make_controller(params)
+
+    def init_pltn_controller(self):
+        self.pltn_controller = self.load_pltn_controller()
+        index = self.pltn_controller.params.vehicle_index
+        self.pltn_distance = pltn.DistanceTracker()   # distance travelled since the start, from the Frenet s
+        self.pltn_outputs = {}                        # vehicle index -> (p, v, time of reception)
+        self.pltn_last_time = None
+        self.pltn_logged_state = None
+
+        # x: distance travelled since the start [m], y: speed [m/s]. This is what the other vehicles listen to.
+        self.pltn_state_pub = self.create_publisher(Vector3Stamped, f'/platoon/veh{index}/state', 10)
+        # x: u_i, y: speed command [m/s], z: e_i = y_(i-1) - y_i
+        self.pltn_control_pub = self.create_publisher(Vector3Stamped, f'/platoon/veh{index}/control', 10)
+        # ||e_i||_L2[0,t]
+        self.pltn_e_l2_pub = self.create_publisher(Float64, f'/platoon/veh{index}/e_l2', 10)
+        # vehicle 1 generates the virtual leader y0 and shares it as vehicle 0
+        self.pltn_leader_pub = None
+        if index == 1:
+            self.pltn_leader_pub = self.create_publisher(Vector3Stamped, '/platoon/veh0/state', 10)
+        else:
+            # every upstream vehicle, so that num_predecessors can change without restarting the node
+            for j in range(index):
+                self.create_subscription(Vector3Stamped, f'/platoon/veh{j}/state',
+                                         lambda msg, j=j: self.pltn_output_cb(j, msg), 10)
+        # True: start the experiment from standstill, False: stop
+        self.create_subscription(Bool, '/platoon/start', self.pltn_start_cb, 10)
+
+    def pltn_output_cb(self, index, data: Vector3Stamped):
+        # stamped on reception: the clocks of the cars are not synchronised
+        self.pltn_outputs[index] = (data.vector.x, data.vector.y, time.monotonic())
+
+    def pltn_start_cb(self, data: Bool):
+        if not data.data:
+            self.pltn_controller.stop('stop command')
+            return
+        if self.pltn_controller.state == pltn.RUN:
+            self.get_logger().warning("PLTN: already running, start ignored. Stop first.")
+            return
+        try:
+            controller = self.load_pltn_controller()   # picks up edited gains
+        except Exception as e:
+            self.get_logger().error(f"PLTN: pltn_params.yaml rejected, not starting: {e}")
+            return
+        if controller.params.vehicle_index != self.pltn_controller.params.vehicle_index:
+            self.get_logger().error("PLTN: vehicle_index changed, restart the controller node. Not starting.")
+            return
+        if self.speed_now is not None and abs(self.speed_now) > 0.1:
+            self.get_logger().warning(
+                f"PLTN: starting at {self.speed_now:.2f} m/s, the analysis assumes zero initial conditions")
+        self.pltn_controller = controller
+        self.pltn_distance.reset()
+        self.pltn_last_time = None
+        self.pltn_controller.start()
+
     def init_ftg_controller(self):
 
         # TODO fix to work without alternative value
@@ -466,6 +547,8 @@ class Controller(Node):
         vs = data.twist.twist.linear.x
         vd = data.twist.twist.linear.y
         self.position_in_map_frenet = np.array([s, d, vs, vd])
+        if self.mode == "PLTN" and self.track_length is not None:
+            self.pltn_distance.update(s, self.track_length)
 
     def state_cb(self, data):
         self.state = data.data
@@ -535,6 +618,55 @@ class Controller(Node):
             self.gap_data.publish(pid_msg)
         return speed, steering_angle
 
+    def pltn_cycle(self):
+        # lateral: PP on the local waypoints, its speed command is discarded
+        _, _, _, steering_angle, L1_point, L1_distance, idx_nearest_waypoint = self.pp_controller.main_loop(
+            "GB_TRACK", self.position_in_odom, self.waypoint_array_in_map, self.speed_now, None,
+            self.position_in_map_frenet, self.acc_now, self.track_length)
+        self.set_lookahead_marker(L1_point, 100)
+        self.visualize_steering(steering_angle)
+        self.l1_pub.publish(Point(x=float(idx_nearest_waypoint), y=L1_distance))
+
+        # longitudinal: thesis controller
+        now = self.get_clock().now().nanoseconds * 1e-9
+        dt = 1 / self.rate if self.pltn_last_time is None else min(max(now - self.pltn_last_time, 0.0), 0.1)
+        self.pltn_last_time = now
+        p, v = self.pltn_distance.traveled, float(self.speed_now)
+        received = time.monotonic()
+        outputs = {j: pltn.VehicleOutput(p_j, v_j, received - t_j) for j, (p_j, v_j, t_j) in self.pltn_outputs.items()}
+        command = self.pltn_controller.step(dt, p, v, outputs)
+        speed = command.v_cmd
+
+        if command.state != self.pltn_logged_state:
+            self.pltn_logged_state = command.state
+            reason = f" ({self.pltn_controller.stop_reason})" if command.state == pltn.STOP else ""
+            self.get_logger().info(f"PLTN: {command.state}{reason}")
+        if command.saturated:
+            self.get_logger().warning("PLTN: speed command saturated, the run is outside the linear model",
+                                      throttle_duration_sec=1.0)
+
+        stamp = self.get_clock().now().to_msg()
+        self.pltn_state_pub.publish(self.create_vector3_msg(stamp, p, v, 0.0))
+        self.pltn_control_pub.publish(self.create_vector3_msg(stamp, command.u, command.v_cmd, command.e))
+        self.pltn_e_l2_pub.publish(Float64(data=float(command.e_l2)))
+        if self.pltn_leader_pub is not None:
+            self.pltn_leader_pub.publish(self.create_vector3_msg(stamp, command.leader.p, command.leader.v, 0.0))
+
+        self.waypoint_safety_counter += 1
+        if self.waypoint_safety_counter >= self.rate / self.state_machine_rate * 10:
+            self.get_logger().warning("[controller_manager] Received no local wpnts. STOPPING!!")
+            self.pltn_controller.stop('no local waypoints')
+            speed = 0.0
+            steering_angle = 0.0
+        return speed, steering_angle
+
+    @staticmethod
+    def create_vector3_msg(stamp, x, y, z):
+        msg = Vector3Stamped()
+        msg.header.stamp = stamp
+        msg.vector.x, msg.vector.y, msg.vector.z = float(x), float(y), float(z)
+        return msg
+
     def ftg_cycle(self):
         speed, steer = self.ftg_controller.process_lidar(self.scan.ranges)
         self.get_logger().warning("[STATE MACHINE] FTGONLY!!!")
@@ -592,6 +724,8 @@ class Controller(Node):
             speed, steer = self.pp_cycle()
         elif self.mode == "FTG":
             speed, steer = self.ftg_cycle()
+        elif self.mode == "PLTN":
+            speed, steer = self.pltn_cycle()
         elif self.mode in ("STMPC", "KMPC"):
             speed, acceleration, jerk, steer = self.mpc_cycle()
 
