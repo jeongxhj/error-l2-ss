@@ -366,11 +366,11 @@ ros2 run lateral_sysid_ros generate_lut --car JET1 --floor dubi
 
 위의 세 가지는 `stack_master/test/test_configs.py`가 검사한다. 나머지는 직접 확인해야 한다.
 
-## 12. 보정 순서
+## 12. Parameter Calibration
 
-앞 단계 결과를 뒤 단계가 쓰므로 이 순서대로 한다.
+반드시 이 순서대로 진행한다.
 
-1. **제원 실측** → `car_model.yaml`. `m`, `wheelbase`, `width_m`은 완료. 앞·뒤 축 하중을 재서 `lf`, `lr`을 채운다.
+1. **차량 외관 실측** → `car_model.yaml`. `m`, `wheelbase`, `width_m`은 완료. 앞·뒤 축 하중을 재서 `lf`, `lr`을 채운다.
 2. **센서 위치 실측** → `static_transforms.yaml`
 3. **조이스틱 확인** → `joy_teleop.yaml`. 축·버튼 번호는 완료.
 4. **서보 범위** → `vesc.yaml`. 바퀴를 띄운 상태에서 직진 위치(`steering_angle_to_servo_offset`)와, 좌우로 끝까지 꺾이되 서보가 무리하지 않는 위치(`servo_min`, `servo_max`)를 찾는다. 스틱 끝에서 그 위치까지 닿도록 필요하면 `steering_min`, `steering_max`를 임시로 넓힌다.
