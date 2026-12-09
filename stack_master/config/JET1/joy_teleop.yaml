@@ -33,5 +33,5 @@ joy_teleop:
           offset: 0.0
         drive-steering_angle:
           axis: 2
-          scale: 0.5
+          scale: 0.4232537577  # done
           offset: 0.0

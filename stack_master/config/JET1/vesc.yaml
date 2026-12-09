@@ -7,9 +7,9 @@
 
     # servo value (0 to 1) =  steering_angle_to_servo_gain * steering angle (radians) + steering_angle_to_servo_offset
     # Includes the former x1.3 steering correction from ackermann_mux.
-    steering_angle_to_servo_gain: 1.131
-    steering_angle_to_servo_offset: 0.57
-
+    steering_angle_to_servo_gain: -1.131
+    steering_angle_to_servo_offset: 0.5213 # done
+      
     port: /dev/ttyACM0
     duty_cycle_min: 0.0
     duty_cycle_max: 0.0
@@ -21,8 +21,8 @@
     speed_max: 69000.0
     position_min: 0.0
     position_max: 0.0
-    servo_min: 0.15
-    servo_max: 0.85
+    servo_min: 0.10   # done
+    servo_max: 1.00   # done
 
 ackermann_to_vesc_node:
   ros__parameters:
@@ -36,8 +36,8 @@ actuation_manager:
     speed_max: 14.375
     max_acceleration: 2.5
     max_deceleration: 2.5
-    steering_min: -0.3271441202
-    steering_max: 0.2917771883
+    steering_min: -0.4232537577   # done
+    steering_max: 0.3725022104    # done
     max_steering_rate: 2.4615384615
     output_rate: 75.0
     command_timeout: 0.2
